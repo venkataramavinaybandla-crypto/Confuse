@@ -1,0 +1,146 @@
+{
+  "project": "Confuse",
+  "version": "0.2-plan",
+  "interface": "terminal-tui",
+  "priority": "speed over credits, without quality drop",
+  "package": {
+    "pypi_name": "confuse-in",
+    "command": "confuse",
+    "ships": "framework only, no model",
+    "pypi_name_availability": "unverified"
+  },
+  "processes": {
+    "ear_daemon": {
+      "role": "always-on clap listener, runs detached from any terminal",
+      "control": {
+        "on": "confuse listen on",
+        "off": "confuse listen off",
+        "status": "confuse listen status",
+        "single_instance": "pid file plus lock file",
+        "autostart": "set by on, removed by off",
+        "only_way_to_stop": "off command"
+      },
+      "mic_owner": true,
+      "audio_retention": "RAM ring buffer of a few seconds, never written to disk, never sent over network",
+      "clap_detection": {
+        "frame_ms": 20,
+        "method": "RMS spike over calibrated noise floor with spike-then-decay shape check",
+        "calibration_seconds": 2,
+        "refractory_ms": 120,
+        "double_window_seconds": 0.7,
+        "triple_window_seconds": 1.0,
+        "post_launch_ignore_seconds": 2
+      },
+      "decoding": {
+        "mode": "state-aware",
+        "confuse_not_running": { "double_clap": "launch confuse immediately", "triple_clap": "no separate action; the 3rd clap falls inside the post-launch ignore window" },
+        "confuse_running": { "double_clap": "ignore", "triple_clap": "graceful close" }
+      },
+      "terminal_launch": "per-OS adapter",
+      "close_policy": "close terminal window only if the daemon spawned it"
+    },
+    "confuse_app": {
+      "role": "TUI, sessions, agent loop, tools, voice and typing together",
+      "launch": ["clap (2 claps)", "typing: confuse"],
+      "registers_with_daemon": "local IPC socket, on start and exit",
+      "voice_precondition": "folder opened and session started or loaded",
+      "startup": ["register with daemon if present", "health-check cloud endpoint", "show menu"],
+      "audio_source": {
+        "interface": "AudioSource",
+        "backends": ["daemon_ipc (daemon running)", "direct_mic (no daemon)"]
+      },
+      "close_sequence": ["cancel running tool", "drop pending approval", "autosave session", "exit"]
+    },
+    "cloud_server": {
+      "host": "google-colab-gpu",
+      "server": "openai-compatible (llama.cpp or vLLM)",
+      "model": "Freebuff Deepseek-v4.1-flash-low",
+      "model_selection": "config value, swappable from Manage Models",
+      "exposure": { "tunnel": "to be chosen in Phase 3; quick tunnel is the baseline", "auth": "bearer token" },
+      "must_be_running_before_use": true
+    }
+  },
+  "speech": {
+    "vad": "silero",
+    "stt": { "engine": "faster-whisper", "model": "small.en", "compute": "int8", "prewarm": true },
+    "runs_only_when": "voice active inside a session",
+    "transcript_hold_seconds": 1.5,
+    "low_confidence_behavior": "ask-confirmation"
+  },
+  "agent_loop": {
+    "language": "python",
+    "frameworks": "none",
+    "streaming": true,
+    "context_policy": "file tree plus only files the model requests",
+    "fix_loop": { "failure_tail_lines": 40, "max_iterations": 4 }
+  },
+  "tools": [
+    { "name": "tree", "access": "read", "approval": "auto" },
+    { "name": "read_file", "access": "read", "approval": "auto" },
+    { "name": "grep", "access": "read", "approval": "auto" },
+    {
+      "name": "apply_patch",
+      "access": "write",
+      "approval": "keypress",
+      "format": "search_replace_blocks",
+      "rule": "old text must match exactly once, otherwise reject and let the model retry"
+    },
+    { "name": "run_tests", "access": "exec", "approval": "keypress" }
+  ],
+  "approval": {
+    "channel": "keypress",
+    "keys": { "y": "approve", "n": "reject", "e": "edit" },
+    "voice_approval_allowed": false
+  },
+  "tui": {
+    "library": ["rich", "prompt_toolkit"],
+    "splash": {
+      "logo": "yellow rubber duck",
+      "wordmark": "ConFUSE",
+      "version_line": "ConFUSE v1.0.0",
+      "tagline": "AI-Powered Confusion Lab",
+      "taglines_secondary": ["Analyze", "Explain", "Resolve"]
+    },
+    "menu": [
+      { "key": "1", "label": "Start a New Session" },
+      { "key": "2", "label": "Load Previous Session" },
+      { "key": "3", "label": "Manage Models" },
+      { "key": "4", "label": "Settings" },
+      { "key": "5", "label": "About" },
+      { "key": "0", "label": "Exit" }
+    ],
+    "prompt": "ConFUSE >",
+    "palette": ["yellow", "grey", "near-black"],
+    "in_session_regions": {
+      "top": ["mic_state", "waveform_meter", "endpoint_status"],
+      "middle": ["transcript", "plan_checklist"],
+      "bottom": ["colored_diff", "approval_prompt"]
+    }
+  },
+  "platform_adapters": {
+    "windows": { "terminal_launch": "Windows Terminal or cmd", "autostart": "Task Scheduler; per-user HKCU Run key fallback when the onlogon task cannot be created without elevation" },
+    "macos": { "terminal_launch": "AppleScript to Terminal", "autostart": "launchd" },
+    "linux": { "terminal_launch": "detect installed terminal emulator", "autostart": "systemd user service" }
+  },
+  "data_flow": [
+    "listen on -> ear daemon owns mic",
+    "2 claps -> daemon opens terminal -> confuse -> register + health check",
+    "user opens folder + session -> voice active",
+    "mic -> vad -> whisper -> transcript -> hold",
+    "transcript + file tree -> tunnel -> model",
+    "model tool calls -> local tools -> approval -> result back to model",
+    "run_tests -> failure tail -> model -> retry up to max_iterations",
+    "3 claps -> graceful close"
+  ],
+  "known_risks": {
+    "double_vs_triple_clap": "solved by state-aware decoding",
+    "false_clap_triggers": "keyboard slams and desk thumps; mitigated by calibration and shape check",
+    "mic_contention": "daemon owns mic, app borrows audio over IPC",
+    "colab_disconnects": "client reconnect path with config-driven endpoint",
+    "stt_mishears": "transcript hold and low-confidence confirmation"
+  },
+  "git": {
+    "gitignored": ["agents.md"],
+    "pushed": ["architecture.json", "memory.md", "context.md", "workflows.md"]
+  }
+}

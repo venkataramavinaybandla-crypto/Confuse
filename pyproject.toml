@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "confuse-in"
+version = "0.1.0"
+description = "Confuse: a voice-controlled CLI coding agent (ear daemon + app)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Confuse" }]
+dependencies = [
+  "sounddevice>=0.4.6",
+  "numpy>=1.24",
+  "psutil>=5.9",
+  "platformdirs>=3.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.4"]
+
+[project.scripts]
+confuse = "confuse_in.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["confuse_in*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
