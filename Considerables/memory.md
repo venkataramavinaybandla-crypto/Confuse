@@ -69,3 +69,29 @@ Limitations:
 - If a terminal emulator is configured to "hold" on exit, the spawned window stays open. Wings, tilix and similar are not in the detection list.
 - `psutil.pid_exists` can be true for a recycled PID; the watchdog may grant one extra grace period in that rare case.
 - `confuse listen test` is the only way to see live RMS; thresholds are not auto-tuned.
+
+## Phase 2 build log
+
+### 2026-12-04 — Voice input: AudioSource, Silero VAD, faster-whisper, hold/confidence gate (done)
+Built:
+- `confuse_in/audio/` (`AudioSource` ABC, `DaemonAudioSource`, `DirectMicAudioSource`, `select_audio_source()`): yields 16 kHz mono 16-bit PCM frames with linear resampling when device rate differs; auto-selects `DaemonAudioSource` when the ear daemon is running and Confuse is registered, otherwise `DirectMicAudioSource`.
+- `confuse_in/ear/daemon.py` & `confuse_in/ear/audio.py`: added `subscribe_audio` / `unsubscribe_audio` IPC messages; daemon forwards PCM16 frames over local IPC only while a registered Confuse client is subscribed and stops immediately on unsubscribe, disconnect, or client death, while clap detection continues independently.
+- `confuse_in/vad.py` (`VadEndpoint`): Silero VAD (ONNX) over 512-sample (32 ms) chunks with configurable pre-roll (~300 ms), minimum blip rejection (250 ms), silence endpointing (400 ms), and hard max utterance cap (15000 ms) stored in `config.py`.
+- `confuse_in/stt.py` (`Transcriber`): `faster-whisper` (`small.en`, auto CUDA/float16 or CPU/int8, `beam_size=1`, `condition_on_previous_text=False`, English for `.en`, `word_timestamps=False`, `vad_filter=False`), background pre-warm with dummy inference and first-run download status line, plus per-utterance `latency_ms` reporting.
+- `confuse_in/voice.py` (`VoiceInput`, `SessionHandle`, `TerminalPromptIO`): session-gated controller (`start(session)` refuses inactive/None sessions) emitting `speech_started`, `speech_ended`, `transcript`, `low_confidence`, `released`, `cancelled`; 1.5 s hold with keypress edit/cancel, low-confidence `y/n/e` confirmation (`I'm confused. Did you say: <text>?`), and unified `on_command(text)` path for both voice and typed input.
+- `confuse_in/cli.py` & `confuse_in/app.py`: added `confuse voice test` diagnostic command and minimal `create_app_voice` hook (inactive until session starts).
+- `tests/`: added `test_audio_sources.py`, `test_vad.py`, `test_voice_pipeline.py`; full suite 39/39 passing (including real `small.en` smoke test).
+
+Deviations:
+- None from `architecture.json` or `workflows.md`. Implementation note: set `HF_HUB_DISABLE_XET=1` by default in `confuse_in/stt.py` before importing `faster_whisper` because `hf_xet` stalled at 63.9 MB on this Windows host while standard HTTP download completed cleanly.
+
+Dependencies:
+- Added `faster-whisper>=1.0`, `silero-vad>=5.1`, `onnxruntime>=1.17`, `prompt_toolkit>=3.0`, `rich>=13.0` to `pyproject.toml` (all within the Phase 2 allowed set).
+
+Measured latency (this host, CPU `int8`, `small.en`):
+- Pre-warm (cached load + 0.5 s dummy inference): 6039 ms.
+- 1.0 s audio transcription (`beam_size=1`, `vad_filter=False`): 3184.5 ms.
+
+Limitations:
+- On CPU-only hosts, `small.en` (`int8`) inference is ~3.2 s for 1 s of audio; CUDA (`float16`) or a smaller model (e.g. `base.en` via config) is needed for sub-second CPU latency.
+- `TerminalPromptIO` interactive keypress hold/edit requires a TTY; non-TTY runs (such as piped subprocess tests) auto-release after `hold_seconds`.

@@ -1,7 +1,7 @@
-# Role: The detached ear daemon: owns the mic, runs the clap detector/decoder, launches and closes Confuse, serves local IPC.
-# Inputs: User config, microphone frames, IPC messages (register/unregister/heartbeat/close/status/inject/shutdown).
-# Output: launch and close actions, a status reply, PID/lock files, and daemon log lines; never audio on disk or network.
-# Threats: Two daemons fighting for the mic, a crashed app leaving stale "running" state, a launch storm from repeated claps, socket accept blocking shutdown, PID reuse.
+# Role: The detached ear daemon: owns the mic, runs the clap detector/decoder, forwards audio to subscribed Confuse clients, serves local IPC.
+# Inputs: User config, microphone frames, IPC messages (register/unregister/heartbeat/close/status/inject/shutdown/subscribe_audio/unsubscribe_audio).
+# Output: launch and close actions, a status reply, optional PCM16 IPC audio frames while subscribed, PID/lock files, and daemon log lines; never audio on disk or network.
+# Threats: Two daemons fighting for the mic, a crashed app leaving stale "running" or subscribed state, slow IPC audio reader stalling clap detection, launch storm, PID reuse.
 # Stack: os, sys, time, queue, threading, collections, dataclasses, psutil, confuse_in.{paths,config,ipc,lock}, confuse_in.ear.{audio,detector,decoder}, confuse_in.platform
 from __future__ import annotations
 
@@ -19,7 +19,14 @@ from typing import Any
 import psutil
 
 from confuse_in import config, ipc, lock, paths
-from confuse_in.ear.audio import AudioUnavailable, InputHandle, open_input
+from confuse_in.ear.audio import (
+    AudioUnavailable,
+    InputHandle,
+    float32_to_pcm16,
+    open_input,
+    resample_float32,
+    rms,
+)
 from confuse_in.ear.decoder import CLOSE, LAUNCH, ClapDecoder
 from confuse_in.ear.detector import ClapDetector
 from confuse_in.platform import launch_confuse
@@ -47,6 +54,15 @@ class _Event:
     payload: Any = None
 
 
+@dataclass
+class _AudioSub:
+    conn: Connection
+    owner_conn: Connection
+    pid: int
+    queue: queue.Queue[bytes | None] = field(default_factory=lambda: queue.Queue(maxsize=128))
+    active: bool = True
+
+
 def prune_clients(
     clients: dict[Any, Client], now: float, timeout: float, pid_alive=psutil.pid_exists
 ) -> list[Any]:
@@ -69,6 +85,8 @@ class EarDaemon:
         self.decoder = ClapDecoder.from_config(cfg)
         self.clients: dict[Any, Client] = {}
         self._clients_lock = threading.Lock()
+        self._audio_subs: dict[Connection, _AudioSub] = {}
+        self._audio_subs_lock = threading.Lock()
         self._events: queue.Queue[_Event] = queue.Queue()
         self._frames: queue.Queue[tuple[float, float]] = queue.Queue(maxsize=512)
         self._stop = threading.Event()
@@ -122,6 +140,15 @@ class EarDaemon:
                 break
 
     def _shutdown(self, listener) -> None:
+        with self._audio_subs_lock:
+            subs = list(self._audio_subs.values())
+            self._audio_subs.clear()
+        for sub in subs:
+            sub.active = False
+            try:
+                sub.queue.put_nowait(None)
+            except queue.Full:
+                pass
         with self._clients_lock:
             clients = list(self.clients.values())
             self.clients.clear()
@@ -171,7 +198,7 @@ class EarDaemon:
                     continue
             handle = self._audio
             try:
-                rms = handle.read_rms()
+                frame = handle.read_frame()
             except Exception as exc:  # device unplugged or PortAudio error
                 self._audio_error = f"read failed: {exc}"
                 _log(f"microphone read failed: {exc}")
@@ -179,15 +206,30 @@ class EarDaemon:
                 self._audio = None
                 self._next_audio_attempt = time.monotonic() + AUDIO_RETRY_SECONDS
                 continue
-            self._recent_rms.append(rms)
+            r = rms(frame)
+            self._recent_rms.append(r)
             try:
-                self._frames.put_nowait((rms, time.monotonic()))
+                self._frames.put_nowait((r, time.monotonic()))
             except queue.Full:
                 try:
                     self._frames.get_nowait()
-                    self._frames.put_nowait((rms, time.monotonic()))
+                    self._frames.put_nowait((r, time.monotonic()))
                 except queue.Empty:
                     pass
+            with self._audio_subs_lock:
+                subs = [s for s in self._audio_subs.values() if s.active]
+            if subs:
+                resampled = resample_float32(frame, handle.samplerate, 16000) if handle.samplerate != 16000 else frame
+                pcm = float32_to_pcm16(resampled)
+                for sub in subs:
+                    try:
+                        sub.queue.put_nowait(pcm)
+                    except queue.Full:
+                        try:
+                            sub.queue.get_nowait()
+                            sub.queue.put_nowait(pcm)
+                        except queue.Empty:
+                            pass
 
     def _drain_frames(self) -> None:
         while True:
@@ -240,14 +282,18 @@ class EarDaemon:
         now = time.monotonic()
         with self._clients_lock:
             dead = prune_clients(self.clients, now, timeout)
+            dead_conns: list[Connection] = []
             for key in dead:
                 client = self.clients.pop(key, None)
                 if client is not None:
+                    dead_conns.append(client.conn)
                     try:
                         client.conn.close()
                     except OSError:
                         pass
             registered = bool(self.clients)
+        for dconn in dead_conns:
+            self._drop_audio_subs_for_owner(dconn)
         if registered != self.decoder.running:
             self.decoder.set_running(registered)
             if not registered:
@@ -302,6 +348,36 @@ class EarDaemon:
                     self._events.put(_Event("close"))
                 elif kind == "inject":
                     conn.send({"type": "injected", "actions": self._inject(str(message.get("kind", "")))})
+                elif kind == "subscribe_audio":
+                    owner_conn: Connection | None = None
+                    owner_pid = 0
+                    with self._clients_lock:
+                        if conn in self.clients:
+                            owner_conn = conn
+                            owner_pid = self.clients[conn].pid
+                        else:
+                            req_pid = int(message.get("pid") or 0)
+                            if req_pid:
+                                for c in self.clients.values():
+                                    if c.pid == req_pid:
+                                        owner_conn = c.conn
+                                        owner_pid = c.pid
+                                        break
+                    if owner_conn is None:
+                        conn.send({"type": "error", "detail": "not registered"})
+                    else:
+                        sub = _AudioSub(conn=conn, owner_conn=owner_conn, pid=owner_pid)
+                        with self._audio_subs_lock:
+                            old = self._audio_subs.pop(conn, None)
+                            if old is not None:
+                                old.active = False
+                            self._audio_subs[conn] = sub
+                        conn.send({"type": "audio_subscribed", "sample_rate": 16000, "channels": 1, "sample_width": 2})
+                        threading.Thread(target=self._send_audio_loop, args=(sub,), daemon=True, name="ear-audio-fwd").start()
+                        _log(f"audio forwarding started (pid {owner_pid})")
+                elif kind == "unsubscribe_audio":
+                    self._drop_audio_sub(conn)
+                    conn.send({"type": "audio_unsubscribed"})
                 elif kind == "shutdown":
                     conn.send({"type": "bye"})
                     self._stop.set()
@@ -310,6 +386,7 @@ class EarDaemon:
         except (EOFError, OSError, ValueError):
             pass
         finally:
+            self._drop_audio_sub(conn)
             if registered_key is not None:
                 self._drop_client(registered_key)
             try:
@@ -317,7 +394,45 @@ class EarDaemon:
             except OSError:
                 pass
 
+    def _send_audio_loop(self, sub: _AudioSub) -> None:
+        while sub.active and not self._stop.is_set():
+            try:
+                pcm = sub.queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if pcm is None or not sub.active:
+                break
+            try:
+                sub.conn.send({"type": "audio_frame", "data": pcm})
+            except (EOFError, OSError, ValueError):
+                break
+        self._drop_audio_sub(sub.conn)
+
+    def _drop_audio_sub(self, conn: Connection) -> None:
+        with self._audio_subs_lock:
+            sub = self._audio_subs.pop(conn, None)
+        if sub is not None:
+            sub.active = False
+            try:
+                sub.queue.put_nowait(None)
+            except queue.Full:
+                pass
+            _log(f"audio forwarding stopped (pid {sub.pid})")
+
+    def _drop_audio_subs_for_owner(self, owner_conn: Connection) -> None:
+        with self._audio_subs_lock:
+            targets = [c for c, s in self._audio_subs.items() if s.owner_conn is owner_conn]
+            removed = [self._audio_subs.pop(c) for c in targets]
+        for sub in removed:
+            sub.active = False
+            try:
+                sub.queue.put_nowait(None)
+            except queue.Full:
+                pass
+            _log(f"audio forwarding stopped (owner pid {sub.pid} gone)")
+
     def _drop_client(self, conn) -> None:
+        self._drop_audio_subs_for_owner(conn)
         with self._clients_lock:
             client = self.clients.pop(conn, None)
             remaining = bool(self.clients)

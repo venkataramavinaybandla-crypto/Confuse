@@ -1,8 +1,8 @@
-# Role: Minimal Confuse app for Phase 1: register with the ear daemon, print one status line, wait, and exit on a close message.
-# Inputs: Local IPC messages (registered/close/heartbeat_ack), CONFUSE_DAEMON_SPAWNED marker, stdin/SIGINT.
-# Output: One status line at start and one at exit; exit code 0 on a graceful close; window closes only if the daemon spawned it.
-# Threats: Registering twice, heartbeat starvation triggering the dead-app fallback, blocking forever when the daemon dies mid-session, closing a user-owned terminal.
-# Stack: os, sys, time, threading, multiprocessing.connection, confuse_in.{ipc,platform}
+# Role: Minimal Confuse app for Phases 1-2: register with the ear daemon, hold an inactive-until-session VoiceInput, and exit on close.
+# Inputs: Local IPC messages (registered/close/heartbeat_ack), CONFUSE_DAEMON_SPAWNED marker, optional active session, stdin/SIGINT.
+# Output: Status lines at start/exit; exit code 0 on graceful close; window closes only if daemon spawned it; voice stays off without a session.
+# Threats: Registering twice, voice activating before a session starts, heartbeat starvation, blocking forever when daemon dies, closing user terminal.
+# Stack: os, sys, time, confuse_in.{ipc,platform,voice}
 from __future__ import annotations
 
 import os
@@ -11,8 +11,17 @@ import time
 
 from confuse_in import ipc
 from confuse_in.platform import close_own_window, spawned_by_daemon
+from confuse_in.voice import SessionHandle, VoiceInput
 
 EXIT_LINE = "Confuse: session closed. Goodbye."
+
+
+def create_app_voice(session: SessionHandle | None = None, on_command=None) -> VoiceInput:
+    """Create VoiceInput; starts it only if an active session is provided."""
+    voice = VoiceInput(on_command=on_command)
+    if session is not None and session.active:
+        voice.start(session)
+    return voice
 
 
 def _report_unavailable(exc: Exception) -> int:

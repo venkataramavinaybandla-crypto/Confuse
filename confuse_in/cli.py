@@ -1,8 +1,8 @@
-# Role: The `confuse` command: starts the minimal app, or controls the ear daemon with listen on/off/status/test and a hidden inject hook.
-# Inputs: sys.argv, per-user config/state paths, the daemon's local IPC, microphone frames for `listen test`.
-# Output: Human-readable status lines and process side effects (spawn/stop the daemon, register/remove autostart); exit codes 0/1/2.
+# Role: The `confuse` command: starts the minimal app, controls the ear daemon with listen on/off/status/test, or runs `voice test`.
+# Inputs: sys.argv, per-user config/state paths, the daemon's local IPC, microphone/daemon frames for `listen test` and `voice test`.
+# Output: Human-readable status/event lines and process side effects (spawn/stop the daemon, register/remove autostart); exit codes 0/1/2.
 # Threats: Starting a second daemon, orphaning the daemon on stop, launching a terminal during `test`, leaking the hidden inject command into help, PID reuse killing an unrelated process.
-# Stack: argparse, os, sys, time, subprocess, psutil, confuse_in.{app,config,ipc,lock,paths,platform}, confuse_in.ear.{audio,detector}
+# Stack: argparse, os, sys, time, subprocess, threading, psutil, confuse_in.{app,config,ipc,lock,paths,platform,voice}, confuse_in.ear.{audio,detector}
 from __future__ import annotations
 
 import argparse
@@ -211,6 +211,99 @@ def cmd_inject(kind: str) -> int:
     return 0
 
 
+def cmd_voice_test() -> int:
+    import threading
+
+    from confuse_in.audio import select_audio_source
+    from confuse_in.voice import SessionHandle, VoiceInput
+
+    cfg = config.load()
+    reg_conn = None
+    stop_beat = threading.Event()
+    try:
+        reg_conn = ipc.connect(timeout=0.5)
+        reg_conn.send({"type": "register", "pid": os.getpid(), "spawned": False})
+        if reg_conn.poll(1.0):
+            reg_conn.recv()
+    except Exception:
+        if reg_conn is not None:
+            try:
+                reg_conn.close()
+            except OSError:
+                pass
+            reg_conn = None
+
+    if reg_conn is not None:
+        def _beat() -> None:
+            while not stop_beat.is_set():
+                if stop_beat.wait(1.0):
+                    break
+                try:
+                    reg_conn.send({"type": "heartbeat"})
+                    if reg_conn.poll(0.5):
+                        reg_conn.recv()
+                except (OSError, EOFError):
+                    break
+
+        threading.Thread(target=_beat, daemon=True, name="voice-test-beat").start()
+
+    source = select_audio_source(cfg)
+    t_start = time.monotonic()
+
+    def _stamp() -> str:
+        elapsed = time.monotonic() - t_start
+        return f"+{elapsed:6.2f}s"
+
+    def _on_event(name: str, payload: dict) -> None:
+        parts = [f"[{_stamp()}] {name}"]
+        if "speech_ms" in payload:
+            parts.append(f"speech_ms={payload['speech_ms']}")
+        if payload.get("discarded"):
+            parts.append("discarded=True")
+        if "text" in payload:
+            parts.append(f"text={payload['text']!r}")
+        if "latency_ms" in payload:
+            parts.append(f"latency={payload['latency_ms']:.1f}ms")
+        if "avg_logprob" in payload:
+            parts.append(f"logprob={payload['avg_logprob']:.2f}")
+        if "no_speech_prob" in payload:
+            parts.append(f"no_speech={payload['no_speech_prob']:.2f}")
+        if "reason" in payload:
+            parts.append(f"reason={payload['reason']}")
+        print(" | ".join(parts), flush=True)
+
+    voice = VoiceInput(cfg=cfg, audio_source=source, on_event=_on_event)
+    print(f"Voice test: source={type(source).__name__}, model={cfg['stt']['model']}. Speak now. Ctrl+C to stop.", flush=True)
+    try:
+        voice.start(SessionHandle(session_id="voice-test", active=True), on_status=lambda msg: print(f"[{_stamp()}] {msg}", flush=True))
+    except Exception as exc:
+        print(f"Voice test failed to start: {exc}", flush=True)
+        stop_beat.set()
+        if reg_conn is not None:
+            try:
+                reg_conn.send({"type": "unregister", "pid": os.getpid()})
+                reg_conn.close()
+            except OSError:
+                pass
+        return 1
+
+    try:
+        while voice.is_active:
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        print("\nVoice test stopped.", flush=True)
+    finally:
+        voice.stop()
+        stop_beat.set()
+        if reg_conn is not None:
+            try:
+                reg_conn.send({"type": "unregister", "pid": os.getpid()})
+                reg_conn.close()
+            except OSError:
+                pass
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="confuse",
@@ -224,6 +317,9 @@ def build_parser() -> argparse.ArgumentParser:
     actions.add_parser("off", help="stop the daemon and remove autostart")
     actions.add_parser("status", help="show daemon state, mic, noise floor and registration")
     actions.add_parser("test", help="foreground mic test: live RMS and every detected clap")
+    voice = sub.add_parser("voice", help="voice input diagnostics")
+    v_actions = voice.add_subparsers(dest="action", metavar="{test}")
+    v_actions.add_parser("test", help="run live voice pipeline and print events with timings")
     return parser
 
 
@@ -250,6 +346,12 @@ def main(argv: list[str] | None = None) -> int:
         if action == "test":
             return cmd_test()
         parser.parse_args(["listen", "--help"])
+        return 2
+    if args.command == "voice":
+        action = getattr(args, "action", None)
+        if action == "test":
+            return cmd_voice_test()
+        parser.parse_args(["voice", "--help"])
         return 2
     parser.print_help()
     return 2

@@ -15,6 +15,11 @@ dependencies = [
   "numpy>=1.24",
   "psutil>=5.9",
   "platformdirs>=3.0",
+  "faster-whisper>=1.0",
+  "silero-vad>=5.1",
+  "onnxruntime>=1.17",
+  "prompt_toolkit>=3.0",
+  "rich>=13.0",
 ]
 
 [project.optional-dependencies]

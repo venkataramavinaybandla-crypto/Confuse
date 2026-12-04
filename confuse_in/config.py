@@ -39,6 +39,26 @@ DEFAULTS: dict[str, Any] = {
         "interval_seconds": 1.0,
         "timeout_seconds": 3.5,
     },
+    "vad": {
+        "threshold": 0.5,
+        "pre_roll_ms": 300,
+        "min_speech_ms": 250,
+        "silence_ms": 400,
+        "max_utterance_ms": 15000,
+    },
+    "stt": {
+        "model": "small.en",
+        "device": "auto",
+        "compute_type": "auto",
+        "beam_size": 1,
+        "condition_on_previous_text": False,
+        "prewarm": True,
+    },
+    "voice": {
+        "hold_seconds": 1.5,
+        "avg_logprob_threshold": -0.8,
+        "no_speech_prob_threshold": 0.6,
+    },
 }
 
 
